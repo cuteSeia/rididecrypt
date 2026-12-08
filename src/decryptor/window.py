@@ -1,410 +1,276 @@
-"""PySide window for the library decryptor."""
+"""Qt cloud downloader for RIDI books."""
 
 import threading
-import time
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QSettings, QThread, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
-    QLabel,
+    QInputDialog,
     QLineEdit,
-    QListWidget,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QStyle,
+    QToolButton,
     QVBoxLayout,
     QWidget,
-    QFileDialog,
 )
 
-from .core import decrypt_library, list_books
+from .ridi_download import download_and_decrypt
 
 STYLE = """
 * { font-family: "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
-QMainWindow, QWidget#root { background-color: #181818; color: #eeeeee; }
-QLabel { color: #dddddd; }
-QLabel#title { font-size: 25px; font-weight: 700; color: #f5f5f5; }
-QLabel#section { font-size: 12px; font-weight: 650; color: #c2c2c2; }
-QLabel#status { font-size: 12px; color: #c6c6c6; }
-QLabel#elapsed { font-size: 12px; font-weight: 600; color: #e2e2e2; }
-QFrame#card {
-    background-color: #232323;
-    border: 1px solid #363636;
-    border-radius: 14px;
+QMainWindow, QWidget#root { background: #131416; color: #e8e8ea; }
+QFrame#panel { background: #17181b; border: 1px solid #292a2e; border-radius: 16px; }
+QLineEdit, QComboBox {
+    background: #202124; color: #eeeeef; border: 1px solid #34363a;
+    border-radius: 9px; padding: 6px 10px; font-size: 13px;
 }
-QLineEdit {
-    background-color: #1c1c1c;
-    border: 1px solid #414141;
-    border-radius: 8px;
-    padding: 9px 11px;
-    font-size: 14px;
-    color: #f0f0f0;
-    selection-color: #ffffff;
-    selection-background-color: #505050;
-}
-QLineEdit:focus { border: 1px solid #858585; background-color: #202020; }
-QLineEdit:disabled { color: #888888; background-color: #202020; }
-QListWidget {
-    background-color: #1c1c1c;
-    color: #e8e8e8;
-    border: 1px solid #363636;
-    border-radius: 9px;
-    padding: 5px;
-    font-size: 14px;
-    outline: none;
-}
-QListWidget::item { color: #e8e8e8; padding: 8px 10px; border-radius: 6px; }
-QListWidget::item:selected { background: #414141; color: #ffffff; }
-QPlainTextEdit {
-    background-color: #1c1c1c;
-    color: #d0d0d0;
-    border: none;
-    border-radius: 9px;
-    padding: 9px 11px;
-    font-family: Menlo, monospace;
-    font-size: 11px;
-}
-QProgressBar {
-    background: #393939;
-    border: none;
-    border-radius: 4px;
-    max-height: 7px;
-}
-QProgressBar::chunk { background: #a0a0a0; border-radius: 4px; }
-QPushButton {
-    background: #303030;
-    color: #e5e5e5;
-    border: 1px solid #414141;
-    border-radius: 8px;
-    padding: 8px 13px;
-    font-size: 13px;
-}
-QPushButton:hover { background: #404040; }
-QPushButton:disabled { color: #888888; background: #292929; border-color: #353535; }
-QPushButton#primary { background: #555555; border: 1px solid #626262; color: #ffffff; font-weight: 650; }
-QPushButton#primary:hover { background: #666666; }
-QPushButton#primary:disabled { background: #393939; border-color: #454545; color: #bcbcbc; }
-QPushButton#logToggle { background: transparent; border: none; color: #a8a8a8; text-align: left; padding-left: 2px; }
-QPushButton#logToggle:hover { color: #eeeeee; background: transparent; }
+QLineEdit:focus, QComboBox:focus { border-color: #666970; }
+QLineEdit::placeholder { color: #77797f; }
+QComboBox::drop-down { border: none; width: 22px; }
+QComboBox QAbstractItemView { background: #202124; color: #eeeeef; selection-background-color: #0866d5; }
+QPushButton, QToolButton { background: transparent; color: #dedee1; border: 1px solid transparent; border-radius: 8px; padding: 4px 8px; }
+QPushButton:hover, QToolButton:hover { background: #292a2e; }
+QPushButton:disabled, QToolButton:disabled { color: #77797f; }
+QPushButton#primary { background: #34363a; border-color: #45474c; color: #f4f4f5; padding: 5px 13px; }
+QProgressBar { background: #303136; border: none; border-radius: 3px; max-height: 5px; }
+QProgressBar::chunk { background: #a8a9ad; border-radius: 3px; }
+QDialog { background: #17181b; color: #eeeeef; }
+QLabel { color: #d7d7da; }
 """
 
 
-class DecryptJob(QThread):
-    logged = Signal(str)
-    progressed = Signal(int, str)
-    status = Signal(str)
+class RidiJob(QThread):
+    progressed = Signal(int)
     finished_ok = Signal(int, int)
     failed = Signal(str)
+    prompt_requested = Signal(str, list, object, object)
 
-    def __init__(self, device_id: str, user_idx: str, output: Path):
+    def __init__(self, device_id, output, webp_direct, keep_images):
         super().__init__()
         self.device_id = device_id
-        self.user_idx = user_idx
         self.output = output
+        self.webp_direct = webp_direct
+        self.keep_images = keep_images
         self._stop = threading.Event()
 
-    def request_stop(self) -> None:
+    def request_stop(self):
         self._stop.set()
 
-    def run(self) -> None:
+    def _prompt(self, message, choices):
+        event, result = threading.Event(), [None]
+        self.prompt_requested.emit(message, choices, event, result)
+        event.wait()
+        return result[0]
+
+    def run(self):
         try:
             progress_lock = threading.Lock()
             progress_value = [0]
 
-            def on_progress(index: int, total: int, title: str, page: int, pages: int) -> None:
-                fraction = ((index - 1) + page / max(pages, 1)) / max(total, 1)
+            def on_progress(fraction):
                 with progress_lock:
                     progress_value[0] = max(progress_value[0], int(fraction * 1000))
-                    self.progressed.emit(progress_value[0], f"{index}/{total}   {title}   {page}/{pages}")
+                    self.progressed.emit(progress_value[0])
 
-            done, failed = decrypt_library(
-                self.device_id,
-                self.user_idx,
-                self.output,
-                log=self.logged.emit,
-                on_progress=on_progress,
-                on_status=self.status.emit,
-                create_formats=True,
-                stop=self._stop,
+            def on_conversion(fraction):
+                with progress_lock:
+                    progress_value[0] = max(progress_value[0], 600 + int(fraction * 400))
+                    self.progressed.emit(progress_value[0])
+
+            done, failed = download_and_decrypt(
+                [], self.device_id, self.output,
+                webp_direct=self.webp_direct, keep_images=self.keep_images,
+                stop=self._stop, on_progress=on_progress,
+                on_conversion_progress=on_conversion, prompt=self._prompt,
             )
             self.finished_ok.emit(done, failed)
         except Exception as exc:
             self.failed.emit(str(exc))
 
 
+class AccountDialog(QDialog):
+    def __init__(self, device_id: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Account")
+        self.setMinimumWidth(360)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.device_id = QLineEdit(device_id)
+        self.device_id.setPlaceholderText("Device ID")
+        form.addRow("Device ID", self.device_id)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("리디 라이브러리")
-        self.resize(780, 690)
-        self.setMinimumSize(640, 600)
+        self.setWindowTitle("Ridi")
+        self.resize(780, 170)
+        self.setMinimumSize(700, 150)
         self.settings = QSettings("Ridi", "Decryptor")
-        self.job = None
-        self._started_at = None
-        self._elapsed_timer = QTimer(self)
-        self._elapsed_timer.setInterval(1000)
-        self._elapsed_timer.timeout.connect(self._update_elapsed)
+        self.device_id_value = ""
+        self.job: RidiJob | None = None
         self.setStyleSheet(STYLE)
         self._build()
         self._restore()
 
-    def _build(self) -> None:
+    def _build(self):
         root = QWidget()
         root.setObjectName("root")
-        root.setAutoFillBackground(True)
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(30, 26, 30, 24)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 16, 16, 16)
 
-        layout.addWidget(self._label("리디 라이브러리", "title"))
+        self.panel = QFrame()
+        self.panel.setObjectName("panel")
+        footer = QHBoxLayout(self.panel)
+        footer.setContentsMargins(8, 7, 8, 7)
+        footer.setSpacing(6)
 
-        card = QFrame()
-        card.setObjectName("card")
-        form = QVBoxLayout(card)
-        form.setContentsMargins(16, 15, 16, 15)
-        form.setSpacing(10)
-        credentials = QHBoxLayout()
-        credentials.setSpacing(12)
-        self.device_id = self._field(credentials, "Device ID", "36자리")
-        self.user_idx = self._field(credentials, "User Index", "숫자만")
-        form.addLayout(credentials)
-        self.user_idx.editingFinished.connect(self.refresh_books)
+        self.account_btn = QToolButton()
+        self.account_btn.setText("◉")
+        self.account_btn.setToolTip("Account")
+        self.account_btn.setFixedSize(30, 32)
+        self.account_btn.clicked.connect(self.edit_account)
+        footer.addWidget(self.account_btn)
 
-        folder_row = QHBoxLayout()
-        folder_row.setSpacing(8)
         self.output = QLineEdit()
-        self.output.setPlaceholderText("저장 폴더")
-        browse = QPushButton("찾기")
-        browse.setFixedWidth(72)
-        browse.clicked.connect(self.choose_output)
-        folder_row.addWidget(self.output, 1)
-        folder_row.addWidget(browse)
-        folder_line = QHBoxLayout()
-        folder_line.setSpacing(12)
-        folder_line.addWidget(self._label("저장 폴더", "section"))
-        folder_line.addLayout(folder_row, 1)
-        form.addLayout(folder_line)
-        layout.addWidget(card)
+        self.output.setPlaceholderText("Output folder")
+        footer.addWidget(self.output, 1)
 
-        list_card = QFrame()
-        list_card.setObjectName("card")
-        list_layout = QVBoxLayout(list_card)
-        list_layout.setContentsMargins(14, 12, 14, 14)
-        list_layout.setSpacing(9)
-        header = QHBoxLayout()
-        self.count_label = self._label("책 목록", "section")
-        header.addWidget(self.count_label)
-        header.addStretch(1)
-        refresh = QPushButton("새로고침")
-        refresh.clicked.connect(self.refresh_books)
-        header.addWidget(refresh)
-        list_layout.addLayout(header)
+        self.browse_btn = QToolButton()
+        self.browse_btn.setIcon(self.style().standardIcon(QStyle.SP_DirIcon))
+        self.browse_btn.setToolTip("Choose output folder")
+        self.browse_btn.setFixedSize(30, 32)
+        self.browse_btn.clicked.connect(self.choose_output)
+        footer.addWidget(self.browse_btn)
 
-        self.books = QListWidget()
-        self.books.setMinimumHeight(145)
-        list_layout.addWidget(self.books, 1)
-        layout.addWidget(list_card, 3)
+        self.image_mode = QComboBox()
+        self.image_mode.addItems(["JPEG / PNG", "WebP"])
+        self.image_mode.setFixedWidth(108)
+        self.image_mode.currentIndexChanged.connect(self._save)
+        footer.addWidget(self.image_mode)
 
-        progress_card = QFrame()
-        progress_card.setObjectName("card")
-        progress_layout = QVBoxLayout(progress_card)
-        progress_layout.setContentsMargins(15, 12, 15, 12)
-        progress_layout.setSpacing(7)
+        self.keep_images = QCheckBox("Keep images")
+        self.keep_images.toggled.connect(self._save)
+        footer.addWidget(self.keep_images)
+
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
-        self.progress.setValue(0)
         self.progress.setTextVisible(False)
-        progress_layout.addWidget(self.progress)
-        progress_info = QHBoxLayout()
-        self.status = self._label("준비됨", "status")
-        progress_info.addWidget(self.status, 1)
-        self.elapsed_label = self._label("소요 시간  00:00", "elapsed")
-        progress_info.addWidget(self.elapsed_label, 0, Qt.AlignRight)
-        progress_layout.addLayout(progress_info)
-        layout.addWidget(progress_card)
+        self.progress.setFixedWidth(50)
+        footer.addWidget(self.progress)
 
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        buttons.addStretch(1)
-        self.start_btn = QPushButton("복호화")
+        self.start_btn = QPushButton("다운로드 + EPUB/PDF")
         self.start_btn.setObjectName("primary")
-        self.start_btn.clicked.connect(self.start)
-        self.stop_btn = QPushButton("중지")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.stop)
-        buttons.addWidget(self.start_btn)
-        buttons.addWidget(self.stop_btn)
-        layout.addLayout(buttons)
+        self.start_btn.clicked.connect(self.start_or_stop)
+        footer.addWidget(self.start_btn)
+        layout.addStretch(1)
+        layout.addWidget(self.panel)
+        layout.addStretch(1)
 
-        self.log_toggle = QPushButton("진행 기록 보기  ▾")
-        self.log_toggle.setObjectName("logToggle")
-        self.log_toggle.setCheckable(True)
-        self.log_toggle.toggled.connect(self._toggle_log)
-        layout.addWidget(self.log_toggle)
-
-        self.log_card = QFrame()
-        self.log_card.setObjectName("card")
-        log_layout = QVBoxLayout(self.log_card)
-        log_layout.setContentsMargins(14, 11, 14, 13)
-        log_layout.setSpacing(7)
-        log_layout.addWidget(self._label("진행 기록", "section"))
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMinimumHeight(86)
-        self.log.setMaximumHeight(118)
-        self.log.setPlaceholderText("진행 기록이 여기에 쌓입니다.")
-        log_layout.addWidget(self.log)
-        self.log_card.setVisible(False)
-        layout.addWidget(self.log_card)
-
-        palette = self.palette()
-        palette.setColor(QPalette.Window, QColor("#181818"))
-        palette.setColor(QPalette.WindowText, QColor("#eeeeee"))
-        palette.setColor(QPalette.Base, QColor("#1c1c1c"))
-        palette.setColor(QPalette.AlternateBase, QColor("#232323"))
-        palette.setColor(QPalette.Text, QColor("#e8e8e8"))
-        palette.setColor(QPalette.PlaceholderText, QColor("#858585"))
-        palette.setColor(QPalette.Button, QColor("#303030"))
-        palette.setColor(QPalette.ButtonText, QColor("#e5e5e5"))
-        palette.setColor(QPalette.Highlight, QColor("#555555"))
-        palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
-        self.setPalette(palette)
-        root.setPalette(palette)
-
-    def _label(self, text: str, name: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName(name)
-        return label
-
-    def _toggle_log(self, visible: bool) -> None:
-        self.log_card.setVisible(visible)
-        self.log_toggle.setText("진행 기록 숨기기  ▴" if visible else "진행 기록 보기  ▾")
-
-    def _field(self, layout: QVBoxLayout, caption: str, placeholder: str) -> QLineEdit:
-        layout.addWidget(self._label(caption, "section"))
-        field = QLineEdit()
-        field.setPlaceholderText(placeholder)
-        field.setClearButtonEnabled(True)
-        layout.addWidget(field)
-        return field
-
-    def _restore(self) -> None:
-        self.device_id.setText(self.settings.value("device_id", ""))
-        self.user_idx.setText(self.settings.value("user_idx", ""))
+    def _restore(self):
+        self.device_id_value = self.settings.value("device_id", "")
+        self.settings.remove("user_idx")
         default_output = str(Path.home() / "Desktop" / "Ridibooks")
         self.output.setText(self.settings.value("output", default_output))
-        if self.user_idx.text().strip():
-            self.refresh_books()
+        self.image_mode.setCurrentIndex(1 if self.settings.value("webp_direct", False, type=bool) else 0)
+        self.keep_images.setChecked(self.settings.value("keep_images", False, type=bool))
 
-    def _save(self) -> None:
-        self.settings.setValue("device_id", self.device_id.text().strip())
-        self.settings.setValue("user_idx", self.user_idx.text().strip())
+    def _save(self, *_args):
+        self.settings.setValue("device_id", self.device_id_value)
         self.settings.setValue("output", self.output.text().strip())
+        self.settings.setValue("webp_direct", self.image_mode.currentIndex() == 1)
+        self.settings.setValue("keep_images", self.keep_images.isChecked())
 
-    def choose_output(self) -> None:
+    def edit_account(self):
+        dialog = AccountDialog(self.device_id_value, self)
+        if dialog.exec() == QDialog.Accepted:
+            self.device_id_value = dialog.device_id.text().strip()
+            self._save()
+
+    def choose_output(self):
         current = self.output.text().strip() or str(Path.home())
-        path = QFileDialog.getExistingDirectory(self, "저장 폴더", current)
+        path = QFileDialog.getExistingDirectory(self, "Choose output folder", current)
         if path:
             self.output.setText(path)
+            self._save()
 
-    def refresh_books(self) -> None:
-        user_idx = self.user_idx.text().strip().lstrip("_")
-        self.books.clear()
-        if not user_idx:
-            self.count_label.setText("책 목록")
-            self.status.setText("User Index 입력")
-            return
-        try:
-            rows = list_books(user_idx)
-        except Exception as exc:
-            self.count_label.setText("책 목록")
-            self.status.setText(str(exc))
-            return
-        for book_id, title in rows:
-            self.books.addItem(title)
-            self.books.item(self.books.count() - 1).setData(Qt.UserRole, book_id)
-        self.count_label.setText(f"책 목록  {len(rows)}권")
-        self.status.setText("준비됨")
-
-    def start(self) -> None:
+    def start_or_stop(self):
         if self.job is not None:
+            self.job.request_stop()
+            self.start_btn.setText("중지 중")
             return
-        device_id = self.device_id.text().strip()
-        user_idx = self.user_idx.text().strip()
+        device_id = self.device_id_value.strip()
         output = self.output.text().strip()
-        if len(device_id) != 36 or not user_idx or not output:
-            QMessageBox.warning(self, "입력 확인", "Device ID, User Index, 저장 폴더를 확인해주세요.")
+        if len(device_id) != 36 or not output:
+            QMessageBox.warning(self, "Check account", "Device ID and output folder are required.")
             return
         self._save()
-        self.log.clear()
         self.progress.setValue(0)
-        self._started_at = time.monotonic()
-        self._update_elapsed()
-        self._elapsed_timer.start()
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.status.setText("복호화 중")
-        self.job = DecryptJob(device_id, user_idx, Path(output))
-        self.job.logged.connect(self.log.appendPlainText)
-        self.job.progressed.connect(self._on_progress)
-        self.job.status.connect(self.status.setText)
+        self.start_btn.setText("중지")
+        self._set_controls_enabled(False)
+        self.job = RidiJob(device_id, Path(output), self.image_mode.currentIndex() == 1, self.keep_images.isChecked())
+        self.job.progressed.connect(self.progress.setValue)
         self.job.finished_ok.connect(self._on_done)
         self.job.failed.connect(self._on_error)
+        self.job.prompt_requested.connect(self._ridi_prompt)
         self.job.finished.connect(self._on_worker_finished)
         self.job.start()
 
-    def stop(self) -> None:
-        if self.job is not None:
-            self.job.request_stop()
-            self.status.setText("진행 중인 페이지 처리가 끝나면 중지합니다")
+    def _ridi_prompt(self, message, choices, event, result):
+        if len(choices) == 2:
+            box = QMessageBox(QMessageBox.Question, "RIDI", message, QMessageBox.Yes | QMessageBox.No, self)
+            box.setButtonText(QMessageBox.Yes, choices[1])
+            box.setButtonText(QMessageBox.No, choices[0])
+            result[0] = 1 if box.exec() == QMessageBox.Yes else 0
+        else:
+            choice, accepted = QInputDialog.getItem(self, "RIDI", message, choices, 0, False)
+            result[0] = choices.index(choice) if accepted else None
+        event.set()
 
-    def _on_progress(self, value: int, text: str) -> None:
-        self.progress.setValue(value)
-        self.status.setText(text)
+    def _set_controls_enabled(self, enabled):
+        for control in (self.account_btn, self.output, self.browse_btn, self.image_mode, self.keep_images):
+            control.setEnabled(enabled)
 
-    def _on_done(self, done: int, failed: int) -> None:
-        self._elapsed_timer.stop()
-        self._update_elapsed()
-        self.progress.setValue(1000)
-        self.status.setText(f"완료  ·  성공 {done}권  ·  실패 {failed}권")
-        self.log.appendPlainText(self.status.text())
+    def _on_done(self, done, failed):
+        if done or failed:
+            self.progress.setValue(1000)
+        if failed:
+            QMessageBox.warning(self, "Finished", f"Success {done} · Failed {failed}")
 
-    def _on_error(self, message: str) -> None:
-        self._elapsed_timer.stop()
-        self._update_elapsed()
-        self.status.setText(message)
-        self.log.appendPlainText(message)
-        self.log_toggle.setChecked(True)
+    def _on_error(self, message):
+        QMessageBox.critical(self, "Error", message)
 
-    def _on_worker_finished(self) -> None:
+    def _on_worker_finished(self):
         if self.job is not None:
             self.job.deleteLater()
             self.job = None
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
+        self.start_btn.setText("다운로드 + EPUB/PDF")
+        self._set_controls_enabled(True)
 
-    def closeEvent(self, event) -> None:
+    def closeEvent(self, event):
         if self.job is not None and self.job.isRunning():
-            QMessageBox.information(self, "작업 중", "복호화가 진행 중입니다. 중지한 뒤 완료되면 창을 닫아주세요.")
+            QMessageBox.information(self, "In progress", "Stop the current job before closing.")
             event.ignore()
             return
         event.accept()
-
-    def _update_elapsed(self) -> None:
-        if self._started_at is None:
-            seconds = 0
-        else:
-            seconds = int(time.monotonic() - self._started_at)
-        hours, remainder = divmod(seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        duration = f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
-        self.elapsed_label.setText(f"소요 시간  {duration}")
 
 
 def font() -> QFont:
