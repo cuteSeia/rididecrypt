@@ -16,6 +16,32 @@ for tool in uv cargo; do
     fi
 done
 
+if ! command -v nasm >/dev/null 2>&1; then
+    echo "NASM is required to build the optimized JPEG converter; installing it..."
+    if [ "$(id -u)" -eq 0 ]; then
+        RUN_ROOT=""
+    elif command -v sudo >/dev/null 2>&1; then
+        RUN_ROOT="sudo"
+    else
+        echo "NASM is missing. Install it with your package manager, then rerun ./build.sh." >&2
+        exit 1
+    fi
+
+    if command -v apt-get >/dev/null 2>&1; then
+        $RUN_ROOT apt-get update
+        $RUN_ROOT apt-get install -y nasm
+    elif command -v dnf >/dev/null 2>&1; then
+        $RUN_ROOT dnf install -y nasm
+    elif command -v pacman >/dev/null 2>&1; then
+        $RUN_ROOT pacman -S --needed --noconfirm nasm
+    elif command -v zypper >/dev/null 2>&1; then
+        $RUN_ROOT zypper --non-interactive install nasm
+    else
+        echo "Unsupported package manager. Install NASM, then rerun ./build.sh." >&2
+        exit 1
+    fi
+fi
+
 uv sync --group build
 cargo build --release --manifest-path rust/fastebook/Cargo.toml
 uv run playwright install chromium
