@@ -280,15 +280,21 @@ def fetch_library(cookies: dict[str, str]) -> list[tuple[str, str, str]]:
     return result
 
 
-def load_library(stop=None) -> list[tuple[str, str, str]]:
+def load_library_session(stop=None) -> tuple[list[tuple[str, str, str]], dict[str, str]]:
     cookies = browser_login(stop=stop)
     try:
-        return fetch_library(cookies)
+        rows = fetch_library(cookies)
     except RidiError as exc:
         if exc.status not in {401, 403}:
             raise
-    cookies = browser_login(force=True, stop=stop)
-    return fetch_library(cookies)
+        cookies = browser_login(force=True, stop=stop)
+        rows = fetch_library(cookies)
+    return rows, cookies
+
+
+def load_library(stop=None) -> list[tuple[str, str, str]]:
+    rows, _cookies = load_library_session(stop=stop)
+    return rows
 
 
 def _device_list(cookies: dict[str, str]) -> list[dict]:
@@ -329,7 +335,7 @@ def download_and_decrypt(
     prompt: Callable[[str, list[str]], int | None],
 ) -> tuple[int, int]:
     """Download, decrypt, then batch-convert the selected library items."""
-    remote_rows = load_library(stop=stop)
+    remote_rows, cookies = load_library_session(stop=stop)
     if preferred_rows:
         wanted = {row[0] for row in preferred_rows}
         rows = [row for row in remote_rows if row[0] in wanted]

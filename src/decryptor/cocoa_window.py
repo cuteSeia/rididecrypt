@@ -25,11 +25,15 @@ from AppKit import (
     NSModalResponseOK,
     NSOpenPanel,
     NSProgressIndicator,
+    NSScrollView,
     NSRoundedBezelStyle,
     NSStackView,
     NSStackViewDistributionFill,
     NSStackViewGravityLeading,
     NSTextField,
+    NSTableColumn,
+    NSTableView,
+    NSTableCellView,
     NSSwitchButton,
     NSSmallControlSize,
     NSSize,
@@ -47,7 +51,7 @@ from Foundation import NSObject, NSUserDefaults
 from PyObjCTools import AppHelper
 from objc import super as objc_super
 
-from .ridi_download import download_and_decrypt
+from .ridi_download import download_and_decrypt, load_library
 from .device_identity import resolve_device_id, save_device_id
 
 
@@ -112,15 +116,18 @@ class CocoaWindow(NSObject):
         self.defaults = NSUserDefaults.standardUserDefaults()
         self.device_id_value = ""
         self.worker = None
+        self.library_worker = None
+        self.login_worker = None
+        self.library_rows = []
         self.stop_event = None
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            NSMakeRect(0, 0, 780, 160),
+            NSMakeRect(0, 0, 820, 600),
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable,
             NSBackingStoreBuffered,
             False,
         )
         self.window.setTitle_("Ridi")
-        self.window.setMinSize_(NSSize(700, 145))
+        self.window.setMinSize_(NSSize(760, 440))
         self.window.setAppearance_(NSAppearance.appearanceNamed_(NSAppearanceNameDarkAqua))
         self.root = self.window.contentView()
         self.window.setDelegate_(self)
@@ -133,6 +140,40 @@ class CocoaWindow(NSObject):
     def _build_controls(self):
         self.root.setWantsLayer_(True)
         self.root.layer().setBackgroundColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(0.075, 0.080, 0.092, 1.0).CGColor())
+
+        self.list_panel = _rounded_panel((0.087, 0.092, 0.108), (0.13, 0.14, 0.16), 14)
+        self.list_panel.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        self.root.addSubview_(self.list_panel)
+
+        self.selection_count = _label("0 / 0", 13)
+        self.selection_count.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        self.list_panel.addSubview_(self.selection_count)
+        self.refresh_button = _symbol_button("arrow.clockwise", "Refresh library", self, "refreshLibrary:")
+        self.refresh_button.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        self.refresh_button.widthAnchor().constraintEqualToConstant_(30).setActive_(True)
+        self.refresh_button.heightAnchor().constraintEqualToConstant_(30).setActive_(True)
+        self.list_panel.addSubview_(self.refresh_button)
+
+        self.library_scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, 700, 400))
+        self.library_scroll.setBorderType_(0)
+        self.library_scroll.setDrawsBackground_(False)
+        self.library_scroll.setHasVerticalScroller_(True)
+        self.library_scroll.setAutohidesScrollers_(True)
+        self.library_scroll.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        self.list_panel.addSubview_(self.library_scroll)
+
+        self.library_table = NSTableView.alloc().initWithFrame_(NSMakeRect(0, 0, 700, 400))
+        self.library_table.setHeaderView_(None)
+        self.library_table.setRowHeight_(50)
+        self.library_table.setIntercellSpacing_(NSSize(0, 9))
+        self.library_table.setAllowsMultipleSelection_(True)
+        self.library_table.setDataSource_(self)
+        self.library_table.setDelegate_(self)
+        self.book_column = NSTableColumn.alloc().initWithIdentifier_("book")
+        self.book_column.setWidth_(700)
+        self.library_table.addTableColumn_(self.book_column)
+        self.library_scroll.setDocumentView_(self.library_table)
+
         self.footer_panel = _rounded_panel((0.087, 0.092, 0.108), (0.13, 0.14, 0.16), 14)
         self.footer_panel.setTranslatesAutoresizingMaskIntoConstraints_(False)
         self.root.addSubview_(self.footer_panel)
@@ -146,6 +187,8 @@ class CocoaWindow(NSObject):
         self.footer_panel.addSubview_(self.footer_stack)
 
         self.account_button = _symbol_button("person.crop.circle", "Account", self, "editAccount:")
+        self.login_button = _button("Chromium 로그인", self, "startLogin:")
+        self.login_button.setToolTip_("Open the RIDI login page in Chromium")
         self.output_field = _field("Output folder")
         self.browse_button = _symbol_button("folder", "Choose output folder", self, "chooseOutput:")
         self.image_mode_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(NSMakeRect(0, 0, 112, 34), False)
@@ -170,13 +213,13 @@ class CocoaWindow(NSObject):
         self.start_button.setBezelStyle_(NSBezelStyleRounded)
         self.start_button.setBezelColor_(NSColor.controlAccentColor())
 
-        controls = (self.account_button, self.output_field, self.browse_button, self.image_mode_popup,
+        controls = (self.account_button, self.login_button, self.output_field, self.browse_button, self.image_mode_popup,
                     self.keep_images_checkbox, self.progress, self.start_button)
         for view in controls:
             self.footer_stack.addView_inGravity_(view, NSStackViewGravityLeading)
-        for view, width in ((self.account_button, 28), (self.browse_button, 28),
-                            (self.image_mode_popup, 106), (self.keep_images_checkbox, 92),
-                            (self.progress, 48), (self.start_button, 174)):
+        for view, width in ((self.account_button, 28), (self.login_button, 100), (self.browse_button, 28),
+                            (self.image_mode_popup, 100), (self.keep_images_checkbox, 88),
+                            (self.progress, 44), (self.start_button, 160)):
             view.widthAnchor().constraintEqualToConstant_(width).setActive_(True)
         for view in (self.account_button, self.browse_button):
             view.heightAnchor().constraintEqualToConstant_(30).setActive_(True)
@@ -188,9 +231,21 @@ class CocoaWindow(NSObject):
         self.output_field.setContentCompressionResistancePriority_forOrientation_(250, 0)
 
         NSLayoutConstraint.activateConstraints_([
+            self.list_panel.leadingAnchor().constraintEqualToAnchor_constant_(self.root.leadingAnchor(), 16),
+            self.list_panel.trailingAnchor().constraintEqualToAnchor_constant_(self.root.trailingAnchor(), -16),
+            self.list_panel.topAnchor().constraintEqualToAnchor_constant_(self.root.topAnchor(), 16),
+            self.list_panel.bottomAnchor().constraintEqualToAnchor_constant_(self.footer_panel.topAnchor(), -12),
+            self.selection_count.leadingAnchor().constraintEqualToAnchor_constant_(self.list_panel.leadingAnchor(), 12),
+            self.selection_count.centerYAnchor().constraintEqualToAnchor_(self.refresh_button.centerYAnchor()),
+            self.refresh_button.trailingAnchor().constraintEqualToAnchor_constant_(self.list_panel.trailingAnchor(), -10),
+            self.refresh_button.topAnchor().constraintEqualToAnchor_constant_(self.list_panel.topAnchor(), 6),
+            self.library_scroll.leadingAnchor().constraintEqualToAnchor_constant_(self.list_panel.leadingAnchor(), 8),
+            self.library_scroll.trailingAnchor().constraintEqualToAnchor_constant_(self.list_panel.trailingAnchor(), -8),
+            self.library_scroll.topAnchor().constraintEqualToAnchor_constant_(self.refresh_button.bottomAnchor(), 4),
+            self.library_scroll.bottomAnchor().constraintEqualToAnchor_constant_(self.list_panel.bottomAnchor(), -8),
             self.footer_panel.leadingAnchor().constraintEqualToAnchor_constant_(self.root.leadingAnchor(), 16),
             self.footer_panel.trailingAnchor().constraintEqualToAnchor_constant_(self.root.trailingAnchor(), -16),
-            self.footer_panel.centerYAnchor().constraintEqualToAnchor_(self.root.centerYAnchor()),
+            self.footer_panel.bottomAnchor().constraintEqualToAnchor_constant_(self.root.bottomAnchor(), -16),
             self.footer_panel.heightAnchor().constraintEqualToConstant_(60),
             self.footer_stack.leadingAnchor().constraintEqualToAnchor_constant_(self.footer_panel.leadingAnchor(), 8),
             self.footer_stack.trailingAnchor().constraintEqualToAnchor_constant_(self.footer_panel.trailingAnchor(), -8),
@@ -199,7 +254,107 @@ class CocoaWindow(NSObject):
         ])
 
     def windowShouldClose_(self, window):
-        return self.worker is None or not self.worker.is_alive()
+        return not any(
+            worker is not None and worker.is_alive()
+            for worker in (self.worker, self.library_worker, self.login_worker)
+        )
+
+    def numberOfRowsInTableView_(self, table_view):
+        return len(self.library_rows)
+
+    def tableView_viewForTableColumn_row_(self, table_view, table_column, row):
+        _book_id, title, author = self.library_rows[row]
+        cell = NSTableCellView.alloc().initWithFrame_(NSMakeRect(0, 0, 600, 50))
+        title_field = _label(title, 13)
+        author_field = _label(author, 11)
+        title_field.setTextColor_(NSColor.labelColor())
+        author_field.setTextColor_(NSColor.secondaryLabelColor())
+        for field in (title_field, author_field):
+            field.setTranslatesAutoresizingMaskIntoConstraints_(False)
+            cell.addSubview_(field)
+        NSLayoutConstraint.activateConstraints_([
+            title_field.leadingAnchor().constraintEqualToAnchor_constant_(cell.leadingAnchor(), 10),
+            title_field.trailingAnchor().constraintEqualToAnchor_constant_(cell.trailingAnchor(), -8),
+            title_field.topAnchor().constraintEqualToAnchor_constant_(cell.topAnchor(), 4),
+            author_field.leadingAnchor().constraintEqualToAnchor_constant_(cell.leadingAnchor(), 10),
+            author_field.trailingAnchor().constraintEqualToAnchor_constant_(cell.trailingAnchor(), -8),
+            author_field.topAnchor().constraintEqualToAnchor_constant_(title_field.bottomAnchor(), 1),
+            author_field.bottomAnchor().constraintEqualToAnchor_constant_(cell.bottomAnchor(), -3),
+        ])
+        return cell
+
+    def tableViewSelectionDidChange_(self, notification):
+        self.selection_count.setStringValue_(
+            f"{self.library_table.numberOfSelectedRows()} / {len(self.library_rows)}"
+        )
+
+    def refreshLibrary_(self, sender):
+        if any(worker is not None and worker.is_alive() for worker in (self.worker, self.library_worker, self.login_worker)):
+            return
+        self.refresh_button.setEnabled_(False)
+        self.login_button.setEnabled_(False)
+        self.start_button.setEnabled_(False)
+
+        def work():
+            try:
+                rows = load_library()
+                AppHelper.callAfter(self._show_library, rows)
+            except Exception as exc:
+                AppHelper.callAfter(self._library_error, str(exc))
+            finally:
+                AppHelper.callAfter(self._library_finished)
+
+        self.library_worker = threading.Thread(target=work, name="ridi-library", daemon=True)
+        self.library_worker.start()
+
+    def _show_library(self, rows):
+        self.library_table.deselectAll_(None)
+        self.library_rows = rows
+        self.library_table.reloadData()
+        self.selection_count.setStringValue_(f"0 / {len(rows)}")
+
+    def _library_error(self, message):
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("RIDI")
+        alert.setInformativeText_(message)
+        alert.addButtonWithTitle_("OK")
+        alert.runModal()
+
+    def _library_finished(self):
+        self.library_worker = None
+        self.refresh_button.setEnabled_(True)
+        self.login_button.setEnabled_(True)
+        self.start_button.setEnabled_(True)
+
+    def startLogin_(self, sender):
+        if any(worker is not None and worker.is_alive() for worker in (self.worker, self.library_worker, self.login_worker)):
+            return
+        self._set_controls_enabled(False)
+        self.start_button.setEnabled_(False)
+
+        def work():
+            error = None
+            try:
+                browser_login(force=True)
+            except Exception as exc:
+                error = str(exc)
+            AppHelper.callAfter(self._login_finished, error)
+
+        self.login_worker = threading.Thread(target=work, name="ridi-login", daemon=True)
+        self.login_worker.start()
+
+    def _login_finished(self, error):
+        self.login_worker = None
+        self._set_controls_enabled(True)
+        self.start_button.setEnabled_(True)
+        if error:
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_("RIDI Login")
+            alert.setInformativeText_(error)
+            alert.addButtonWithTitle_("OK")
+            alert.runModal()
+            return
+        self.refreshLibrary_(None)
 
     def editAccount_(self, sender):
         alert = NSAlert.alloc().init()
@@ -267,6 +422,8 @@ class CocoaWindow(NSObject):
             self.stop_event.set()
             self.start_button.setTitle_("중지 중")
             return
+        if any(worker is not None and worker.is_alive() for worker in (self.library_worker, self.login_worker)):
+            return
         device_id = self.device_id_value.strip()
         output = self.output_field.stringValue().strip()
         if len(device_id) != 36 or not output:
@@ -283,6 +440,12 @@ class CocoaWindow(NSObject):
         self.start_button.setTitle_("중지")
         self._set_controls_enabled(False)
         self.stop_event = threading.Event()
+        selected_indices = self.library_table.selectedRowIndexes()
+        selected_rows = [
+            self.library_rows[index]
+            for index in range(len(self.library_rows))
+            if selected_indices.containsIndex_(index)
+        ]
 
         def prompt(message, choices):
             event, result = threading.Event(), [None]
@@ -299,7 +462,7 @@ class CocoaWindow(NSObject):
         def work():
             try:
                 result = download_and_decrypt(
-                    [], device_id, Path(output), webp_direct=webp_direct,
+                    selected_rows, device_id, Path(output), webp_direct=webp_direct,
                     keep_images=keep_images, stop=self.stop_event,
                     on_progress=on_progress, on_conversion_progress=on_conversion,
                     prompt=prompt,
@@ -333,7 +496,8 @@ class CocoaWindow(NSObject):
 
     def _set_controls_enabled(self, enabled):
         for control in (self.account_button, self.output_field, self.browse_button,
-                        self.image_mode_popup, self.keep_images_checkbox):
+                        self.image_mode_popup, self.keep_images_checkbox, self.login_button,
+                        self.refresh_button, self.library_table):
             control.setEnabled_(enabled)
 
     def _set_progress_max(self, value):
@@ -383,4 +547,5 @@ def run():
     controller = CocoaWindow.alloc().init()
     controller.window.makeKeyAndOrderFront_(None)
     app.activateIgnoringOtherApps_(True)
+    AppHelper.callAfter(controller.refreshLibrary_, None)
     AppHelper.runEventLoop()
