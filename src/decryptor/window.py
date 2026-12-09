@@ -4,9 +4,10 @@ import os
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QThread, Signal
+from PySide6.QtCore import QSettings, QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -16,7 +17,10 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -27,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .ridi_download import browser_login, download_and_decrypt
+from .ridi_download import browser_login, download_and_decrypt, load_library
 from .device_identity import resolve_device_id, save_device_id
 
 STYLE = """
@@ -48,6 +52,10 @@ QPushButton:disabled, QToolButton:disabled { color: #77797f; }
 QPushButton#primary { background: #34363a; border-color: #45474c; color: #f4f4f5; padding: 5px 13px; }
 QProgressBar { background: #303136; border: none; border-radius: 3px; max-height: 5px; }
 QProgressBar::chunk { background: #a8a9ad; border-radius: 3px; }
+QListWidget { background: #17181b; color: #e8e8ea; border: 1px solid #292a2e; border-radius: 14px; padding: 6px; outline: none; }
+QListWidget::item { border-radius: 8px; }
+QListWidget::item:selected { background: #292a2e; }
+QLabel#author { color: #92949a; font-size: 12px; }
 QDialog { background: #17181b; color: #eeeeef; }
 QLabel { color: #d7d7da; }
 """
@@ -59,8 +67,9 @@ class RidiJob(QThread):
     failed = Signal(str)
     prompt_requested = Signal(str, list, object, object)
 
-    def __init__(self, device_id, output, webp_direct, keep_images):
+    def __init__(self, selected_rows, device_id, output, webp_direct, keep_images):
         super().__init__()
+        self.selected_rows = selected_rows
         self.device_id = device_id
         self.output = output
         self.webp_direct = webp_direct
@@ -92,7 +101,7 @@ class RidiJob(QThread):
                     self.progressed.emit(progress_value[0])
 
             done, failed = download_and_decrypt(
-                [], self.device_id, self.output,
+                self.selected_rows, self.device_id, self.output,
                 webp_direct=self.webp_direct, keep_images=self.keep_images,
                 stop=self._stop, on_progress=on_progress,
                 on_conversion_progress=on_conversion, prompt=self._prompt,
@@ -104,10 +113,23 @@ class RidiJob(QThread):
 
 class ChromiumLoginJob(QThread):
     failed = Signal(str)
+    succeeded = Signal()
 
     def run(self):
         try:
             browser_login(force=True)
+            self.succeeded.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class LibraryJob(QThread):
+    loaded = Signal(list)
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            self.loaded.emit(load_library())
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -133,8 +155,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Ridi")
-        self.resize(780, 170)
-        self.setMinimumSize(700, 150)
+        self.resize(780, 560)
+        self.setMinimumSize(680, 400)
         config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
         config_dir = config_home / "rididecryptor"
         config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -145,9 +167,13 @@ class MainWindow(QMainWindow):
         self.device_id_value = ""
         self.job: RidiJob | None = None
         self.login_job: ChromiumLoginJob | None = None
+        self._login_succeeded = False
+        self.library_job: LibraryJob | None = None
+        self.library_rows: list[tuple[str, str, str]] = []
         self.setStyleSheet(STYLE)
         self._build()
         self._restore()
+        QTimer.singleShot(0, self.refresh_library)
 
     def _build(self):
         root = QWidget()
@@ -155,6 +181,26 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
         layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        list_header = QHBoxLayout()
+        list_header.setContentsMargins(2, 0, 2, 0)
+        self.selection_count = QLabel("0 / 0")
+        list_header.addWidget(self.selection_count)
+        list_header.addStretch(1)
+        self.refresh_btn = QToolButton()
+        self.refresh_btn.setText("↻")
+        self.refresh_btn.setToolTip("Refresh library")
+        self.refresh_btn.setFixedSize(30, 30)
+        self.refresh_btn.clicked.connect(self.refresh_library)
+        list_header.addWidget(self.refresh_btn)
+        layout.addLayout(list_header)
+
+        self.book_list = QListWidget()
+        self.book_list.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        self.book_list.setSpacing(9)
+        self.book_list.itemSelectionChanged.connect(self._update_selection_count)
+        layout.addWidget(self.book_list, 1)
 
         self.panel = QFrame()
         self.panel.setObjectName("panel")
@@ -205,9 +251,7 @@ class MainWindow(QMainWindow):
         self.start_btn.setObjectName("primary")
         self.start_btn.clicked.connect(self.start_or_stop)
         footer.addWidget(self.start_btn)
-        layout.addStretch(1)
         layout.addWidget(self.panel)
-        layout.addStretch(1)
 
     def _restore(self):
         for key in ("device_id", "output", "webp_direct", "keep_images"):
@@ -224,6 +268,62 @@ class MainWindow(QMainWindow):
         self.output.setText(self.settings.value("output", default_output))
         self.image_mode.setCurrentIndex(1 if self.settings.value("webp_direct", False, type=bool) else 0)
         self.keep_images.setChecked(self.settings.value("keep_images", False, type=bool))
+
+    def refresh_library(self):
+        if self.library_job is not None or self.job is not None or self.login_job is not None:
+            return
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.setText("…")
+        self.login_btn.setEnabled(False)
+        self.start_btn.setEnabled(False)
+        self.library_job = LibraryJob(self)
+        self.library_job.loaded.connect(self._show_library)
+        self.library_job.failed.connect(self._library_error)
+        self.library_job.finished.connect(self._library_finished)
+        self.library_job.start()
+
+    def _show_library(self, rows):
+        self.library_rows = rows
+        self.book_list.blockSignals(True)
+        self.book_list.clear()
+        for row in rows:
+            _book_id, title, author = row
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, row)
+            item.setSizeHint(QSize(100, 52))
+            self.book_list.addItem(item)
+
+            cell = QWidget()
+            cell.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            cell_layout = QVBoxLayout(cell)
+            cell_layout.setContentsMargins(10, 4, 10, 4)
+            cell_layout.setSpacing(0)
+            title_label = QLabel(title)
+            title_label.setFont(QFont("sans-serif", 13))
+            author_label = QLabel(author)
+            author_label.setObjectName("author")
+            cell_layout.addWidget(title_label)
+            cell_layout.addWidget(author_label)
+            self.book_list.setItemWidget(item, cell)
+        self.book_list.blockSignals(False)
+        self._update_selection_count()
+
+    def _update_selection_count(self):
+        self.selection_count.setText(
+            f"{len(self.book_list.selectedItems())} / {len(self.library_rows)}"
+        )
+
+    def _library_error(self, message):
+        QMessageBox.warning(self, "RIDI", message)
+
+    def _library_finished(self):
+        if self.library_job is not None:
+            self.library_job.deleteLater()
+            self.library_job = None
+        self.refresh_btn.setText("↻")
+        self.refresh_btn.setEnabled(True)
+        self.login_btn.setEnabled(True)
+        self.start_btn.setEnabled(True)
 
     def _save(self, *_args):
         self.settings.setValue("device_id", self.device_id_value)
@@ -258,26 +358,35 @@ class MainWindow(QMainWindow):
             self._save()
 
     def start_login(self):
-        if self.login_job is not None or self.job is not None:
+        if self.login_job is not None or self.job is not None or self.library_job is not None:
             return
         self._set_controls_enabled(False)
         self.start_btn.setEnabled(False)
         self.login_btn.setText("Chromium 여는 중")
+        self._login_succeeded = False
         self.login_job = ChromiumLoginJob(self)
         self.login_job.failed.connect(self._on_login_error)
+        self.login_job.succeeded.connect(self._mark_login_success)
         self.login_job.finished.connect(self._on_login_finished)
         self.login_job.start()
+
+    def _mark_login_success(self):
+        self._login_succeeded = True
 
     def _on_login_error(self, message):
         QMessageBox.warning(self, "RIDI Login", message)
 
     def _on_login_finished(self):
+        succeeded = self._login_succeeded
+        self._login_succeeded = False
         if self.login_job is not None:
             self.login_job.deleteLater()
             self.login_job = None
         self.login_btn.setText("Chromium 로그인")
         self._set_controls_enabled(True)
         self.start_btn.setEnabled(True)
+        if succeeded:
+            QTimer.singleShot(0, self.refresh_library)
 
     def start_or_stop(self):
         if self.job is not None:
@@ -295,7 +404,13 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.start_btn.setText("중지")
         self._set_controls_enabled(False)
-        self.job = RidiJob(device_id, Path(output), self.image_mode.currentIndex() == 1, self.keep_images.isChecked())
+        selected_rows = [
+            item.data(Qt.ItemDataRole.UserRole) for item in self.book_list.selectedItems()
+        ]
+        self.job = RidiJob(
+            selected_rows, device_id, Path(output),
+            self.image_mode.currentIndex() == 1, self.keep_images.isChecked(),
+        )
         self.job.progressed.connect(self.progress.setValue)
         self.job.finished_ok.connect(self._on_done)
         self.job.failed.connect(self._on_error)
@@ -315,7 +430,10 @@ class MainWindow(QMainWindow):
         event.set()
 
     def _set_controls_enabled(self, enabled):
-        for control in (self.account_btn, self.login_btn, self.output, self.browse_btn, self.image_mode, self.keep_images):
+        for control in (
+            self.account_btn, self.login_btn, self.output, self.browse_btn,
+            self.image_mode, self.keep_images, self.refresh_btn, self.book_list,
+        ):
             control.setEnabled(enabled)
 
     def _on_done(self, done, failed):
@@ -335,6 +453,10 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(True)
 
     def closeEvent(self, event):
+        if self.library_job is not None and self.library_job.isRunning():
+            QMessageBox.information(self, "In progress", "Wait for the library to load before closing.")
+            event.ignore()
+            return
         if self.login_job is not None and self.login_job.isRunning():
             QMessageBox.information(self, "In progress", "Close the Chromium login before closing the app.")
             event.ignore()

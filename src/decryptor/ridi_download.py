@@ -280,6 +280,17 @@ def fetch_library(cookies: dict[str, str]) -> list[tuple[str, str, str]]:
     return result
 
 
+def load_library(stop=None) -> list[tuple[str, str, str]]:
+    cookies = browser_login(stop=stop)
+    try:
+        return fetch_library(cookies)
+    except RidiError as exc:
+        if exc.status not in {401, 403}:
+            raise
+    cookies = browser_login(force=True, stop=stop)
+    return fetch_library(cookies)
+
+
 def _device_list(cookies: dict[str, str]) -> list[dict]:
     result = _request(f"{ACCOUNT}/api/user-devices/app", cookies)
     devices = result.get("userDevices", []) if isinstance(result, dict) else []
@@ -318,27 +329,14 @@ def download_and_decrypt(
     prompt: Callable[[str, list[str]], int | None],
 ) -> tuple[int, int]:
     """Download, decrypt, then batch-convert the selected library items."""
-    cookies = browser_login(stop=stop)
-    try:
-        remote_rows = fetch_library(cookies)
-    except RidiError as exc:
-        if exc.status not in {401, 403}:
-            raise
-        cookies = browser_login(force=True, stop=stop)
-        remote_rows = fetch_library(cookies)
+    remote_rows = load_library(stop=stop)
     if preferred_rows:
         wanted = {row[0] for row in preferred_rows}
         rows = [row for row in remote_rows if row[0] in wanted]
     else:
         if not remote_rows:
             raise RidiError("RIDI 서재에서 책을 찾지 못했습니다.")
-        selected = prompt("내려받을 책을 선택하세요.", ["취소", "전체", *(row[1] for row in remote_rows)])
-        if selected == 1:
-            rows = remote_rows
-        elif selected is None or selected <= 1 or selected > len(remote_rows) + 1:
-            return 0, 0
-        else:
-            rows = [remote_rows[selected - 2]]
+        rows = remote_rows
     if preferred_rows and not rows:
         raise RidiError("선택한 책을 RIDI 서재에서 찾지 못했습니다. 서재를 새로고침해 주세요.")
 
