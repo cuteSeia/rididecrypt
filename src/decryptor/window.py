@@ -1,5 +1,6 @@
 """Qt cloud downloader for RIDI books."""
 
+import os
 import threading
 from pathlib import Path
 
@@ -133,7 +134,13 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Ridi")
         self.resize(780, 170)
         self.setMinimumSize(700, 150)
-        self.settings = QSettings("Ridi", "Decryptor")
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")).expanduser()
+        config_dir = config_home / "rididecryptor"
+        config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(config_dir, 0o700)
+        self.settings = QSettings(str(config_dir / "settings.ini"), QSettings.IniFormat)
+        self.settings.setFallbacksEnabled(False)
+        self.legacy_settings = QSettings("Ridi", "Decryptor")
         self.device_id_value = ""
         self.job: RidiJob | None = None
         self.login_job: ChromiumLoginJob | None = None
@@ -202,6 +209,10 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
 
     def _restore(self):
+        for key in ("device_id", "output", "webp_direct", "keep_images"):
+            if not self.settings.contains(key) and self.legacy_settings.contains(key):
+                self.settings.setValue(key, self.legacy_settings.value(key))
+        self.settings.sync()
         self.device_id_value = self.settings.value("device_id", "")
         self.settings.remove("user_idx")
         default_output = str(Path.home() / "Desktop" / "Ridibooks")
@@ -214,12 +225,21 @@ class MainWindow(QMainWindow):
         self.settings.setValue("output", self.output.text().strip())
         self.settings.setValue("webp_direct", self.image_mode.currentIndex() == 1)
         self.settings.setValue("keep_images", self.keep_images.isChecked())
+        self.settings.sync()
+        if self.settings.status() != QSettings.NoError:
+            return False
+        try:
+            os.chmod(self.settings.fileName(), 0o600)
+        except OSError:
+            return False
+        return True
 
     def edit_account(self):
         dialog = AccountDialog(self.device_id_value, self)
         if dialog.exec() == QDialog.Accepted:
             self.device_id_value = dialog.device_id.text().strip()
-            self._save()
+            if not self._save():
+                QMessageBox.critical(self, "Account", "Device ID could not be saved.")
 
     def choose_output(self):
         current = self.output.text().strip() or str(Path.home())
@@ -260,7 +280,9 @@ class MainWindow(QMainWindow):
         if len(device_id) != 36 or not output:
             QMessageBox.warning(self, "Check account", "Device ID and output folder are required.")
             return
-        self._save()
+        if not self._save():
+            QMessageBox.critical(self, "Settings", "Settings could not be saved.")
+            return
         self.progress.setValue(0)
         self.start_btn.setText("중지")
         self._set_controls_enabled(False)
