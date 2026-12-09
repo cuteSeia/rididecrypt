@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import PurePosixPath
 from typing import Any, Callable
@@ -64,6 +65,20 @@ def _is_expired_or_unavailable(error: Exception) -> bool:
         "대여가 종료", "이용 기간 만료", "이용기간 만료", "만료된 대여",
         "rental expired", "rental period expired", "borrow expired",
     ))
+
+
+def _rental_expired(item: dict, now: datetime | None = None) -> bool:
+    """Check the library API's expiry timestamp without hiding unknown entries."""
+    expires = item.get("expireDate")
+    if not isinstance(expires, str) or not expires:
+        return False
+    try:
+        expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    return expiry <= (now or datetime.now(timezone.utc))
 
 
 def _camelize(value):
@@ -217,6 +232,7 @@ def fetch_library(cookies: dict[str, str]) -> list[tuple[str, str, str]]:
                 )
         raise RidiError("RIDI 서재에 다운로드할 책이 없습니다.")
 
+    now = datetime.now(timezone.utc)
     expanded_items = []
     for item in items:
         try:
@@ -225,10 +241,11 @@ def fetch_library(cookies: dict[str, str]) -> list[tuple[str, str, str]]:
         except (TypeError, ValueError):
             unit_id, unit_count = 0, 1
         if unit_id <= 0 or unit_count <= 1:
-            expanded_items.append(item)
+            if not _rental_expired(item, now):
+                expanded_items.append(item)
             continue
 
-        unit_items, offset = [], 0
+        unit_items, offset, unit_item_count = [], 0, 0
         while True:
             query = urllib.parse.urlencode({
                 "offset": offset, "limit": page_size,
@@ -238,20 +255,30 @@ def fetch_library(cookies: dict[str, str]) -> list[tuple[str, str, str]]:
             page = result.get("items") if isinstance(result, dict) else None
             if not isinstance(page, list):
                 raise RidiError(f"시리즈 권 목록 응답이 올바르지 않습니다 (unit_id={unit_id}).")
-            unit_items.extend(volume for volume in page if isinstance(volume, dict) and volume.get("bId"))
+            unit_item_count += sum(
+                1 for volume in page
+                if isinstance(volume, dict) and volume.get("bId")
+            )
+            unit_items.extend(
+                volume for volume in page
+                if isinstance(volume, dict) and volume.get("bId")
+                and not _rental_expired(volume, now)
+            )
             if len(page) < page_size:
                 break
             offset += page_size
-        if not unit_items or len(unit_items) < unit_count:
+        if unit_item_count < unit_count:
             raise RidiError(
                 f"시리즈 권 목록이 일부만 반환됐습니다 (unit_id={unit_id}, "
-                f"{len(unit_items)}/{unit_count}권)."
+                f"{unit_item_count}/{unit_count}권)."
             )
         for volume in unit_items:
             volume["_unitTitle"] = item.get("unitTitle", "")
         expanded_items.extend(unit_items)
 
     items = expanded_items
+    if not items:
+        return []
     ids = [str(item["bId"]) for item in items]
     metadata = {}
     for start in range(0, len(ids), 100):
