@@ -30,4 +30,6 @@ Linux에서는 해당 시스템에서 실행합니다.
 ./build.sh
 ```
 
+처음 실행할 때 sudo 권한으로 빌드 패키지와 uv, Rust, Chromium을 설치합니다.
+
 결과물은 Chromium을 포함한 단일 실행 파일 `dist/RidiDecryptor`입니다.
