@@ -322,7 +322,7 @@ def download_and_decrypt(
     try:
         remote_rows = fetch_library(cookies)
     except RidiError as exc:
-        if exc.status != 401:
+        if exc.status not in {401, 403}:
             raise
         cookies = browser_login(force=True, stop=stop)
         remote_rows = fetch_library(cookies)

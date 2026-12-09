@@ -44,7 +44,7 @@ fi
 
 uv sync --group build
 cargo build --release --manifest-path rust/fastebook/Cargo.toml
-uv run playwright install chromium
+uv run playwright install --with-deps chromium
 
 PLAYWRIGHT_ROOT=$(uv run python -c 'from pathlib import Path; import os; print(Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", Path.home() / ".cache/ms-playwright")).expanduser())')
 CHROMIUM_REVISION=$(uv run python -c 'import json, playwright; from pathlib import Path; p=Path(playwright.__file__).parent / "driver/package/browsers.json"; data=json.loads(p.read_text()); print(next(b["revision"] for b in data["browsers"] if b["name"] == "chromium"))')
