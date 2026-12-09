@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .ridi_download import download_and_decrypt
+from .ridi_download import browser_login, download_and_decrypt
 
 STYLE = """
 * { font-family: "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
@@ -100,6 +100,16 @@ class RidiJob(QThread):
             self.failed.emit(str(exc))
 
 
+class ChromiumLoginJob(QThread):
+    failed = Signal(str)
+
+    def run(self):
+        try:
+            browser_login(force=True)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class AccountDialog(QDialog):
     def __init__(self, device_id: str, parent=None):
         super().__init__(parent)
@@ -126,6 +136,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("Ridi", "Decryptor")
         self.device_id_value = ""
         self.job: RidiJob | None = None
+        self.login_job: ChromiumLoginJob | None = None
         self.setStyleSheet(STYLE)
         self._build()
         self._restore()
@@ -149,6 +160,11 @@ class MainWindow(QMainWindow):
         self.account_btn.setFixedSize(30, 32)
         self.account_btn.clicked.connect(self.edit_account)
         footer.addWidget(self.account_btn)
+
+        self.login_btn = QPushButton("Chromium 로그인")
+        self.login_btn.setToolTip("Open the RIDI login page in Chromium")
+        self.login_btn.clicked.connect(self.start_login)
+        footer.addWidget(self.login_btn)
 
         self.output = QLineEdit()
         self.output.setPlaceholderText("Output folder")
@@ -212,6 +228,28 @@ class MainWindow(QMainWindow):
             self.output.setText(path)
             self._save()
 
+    def start_login(self):
+        if self.login_job is not None or self.job is not None:
+            return
+        self._set_controls_enabled(False)
+        self.start_btn.setEnabled(False)
+        self.login_btn.setText("Chromium 여는 중")
+        self.login_job = ChromiumLoginJob(self)
+        self.login_job.failed.connect(self._on_login_error)
+        self.login_job.finished.connect(self._on_login_finished)
+        self.login_job.start()
+
+    def _on_login_error(self, message):
+        QMessageBox.warning(self, "RIDI Login", message)
+
+    def _on_login_finished(self):
+        if self.login_job is not None:
+            self.login_job.deleteLater()
+            self.login_job = None
+        self.login_btn.setText("Chromium 로그인")
+        self._set_controls_enabled(True)
+        self.start_btn.setEnabled(True)
+
     def start_or_stop(self):
         if self.job is not None:
             self.job.request_stop()
@@ -246,7 +284,7 @@ class MainWindow(QMainWindow):
         event.set()
 
     def _set_controls_enabled(self, enabled):
-        for control in (self.account_btn, self.output, self.browse_btn, self.image_mode, self.keep_images):
+        for control in (self.account_btn, self.login_btn, self.output, self.browse_btn, self.image_mode, self.keep_images):
             control.setEnabled(enabled)
 
     def _on_done(self, done, failed):
@@ -266,6 +304,10 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(True)
 
     def closeEvent(self, event):
+        if self.login_job is not None and self.login_job.isRunning():
+            QMessageBox.information(self, "In progress", "Close the Chromium login before closing the app.")
+            event.ignore()
+            return
         if self.job is not None and self.job.isRunning():
             QMessageBox.information(self, "In progress", "Stop the current job before closing.")
             event.ignore()
