@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from .ridi_download import browser_login, download_and_decrypt
+from .device_identity import resolve_device_id, save_device_id
 
 STYLE = """
 * { font-family: "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
@@ -213,7 +214,11 @@ class MainWindow(QMainWindow):
             if not self.settings.contains(key) and self.legacy_settings.contains(key):
                 self.settings.setValue(key, self.legacy_settings.value(key))
         self.settings.sync()
-        self.device_id_value = self.settings.value("device_id", "")
+        self.device_id_value = resolve_device_id(
+            self.settings.value("device_id", "") or self.legacy_settings.value("device_id", "")
+        )
+        self.settings.setValue("device_id", self.device_id_value)
+        self.settings.sync()
         self.settings.remove("user_idx")
         default_output = str(Path.home() / "Desktop" / "Ridibooks")
         self.output.setText(self.settings.value("output", default_output))
@@ -237,7 +242,11 @@ class MainWindow(QMainWindow):
     def edit_account(self):
         dialog = AccountDialog(self.device_id_value, self)
         if dialog.exec() == QDialog.Accepted:
-            self.device_id_value = dialog.device_id.text().strip()
+            try:
+                self.device_id_value = save_device_id(dialog.device_id.text())
+            except (ValueError, OSError) as exc:
+                QMessageBox.critical(self, "Account", f"Invalid Device ID: {exc}")
+                return
             if not self._save():
                 QMessageBox.critical(self, "Account", "Device ID could not be saved.")
 

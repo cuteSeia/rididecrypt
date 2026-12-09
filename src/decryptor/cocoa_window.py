@@ -48,6 +48,7 @@ from PyObjCTools import AppHelper
 from objc import super as objc_super
 
 from .ridi_download import download_and_decrypt
+from .device_identity import resolve_device_id, save_device_id
 
 
 def _label(text: str, size: float = 13):
@@ -216,11 +217,21 @@ class CocoaWindow(NSObject):
         form.addView_inGravity_(field, NSStackViewGravityLeading)
         alert.setAccessoryView_(form)
         if alert.runModal() == NSAlertFirstButtonReturn:
-            self.device_id_value = field.stringValue().strip()
+            try:
+                self.device_id_value = save_device_id(field.stringValue())
+            except (ValueError, OSError) as exc:
+                error = NSAlert.alloc().init()
+                error.setMessageText_("Invalid Device ID")
+                error.setInformativeText_(str(exc))
+                error.addButtonWithTitle_("OK")
+                error.runModal()
+                return
             self._save()
 
     def _restore(self):
-        self.device_id_value = self.defaults.stringForKey_("device_id") or ""
+        self.device_id_value = resolve_device_id(self.defaults.stringForKey_("device_id") or "")
+        self.defaults.setObject_forKey_(self.device_id_value, "device_id")
+        self.defaults.synchronize()
         self.defaults.removeObjectForKey_("user_idx")
         default_output = str(Path.home() / "Desktop" / "Ridibooks")
         self.output_field.setStringValue_(self.defaults.stringForKey_("output") or default_output)
